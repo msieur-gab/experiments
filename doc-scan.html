@@ -583,13 +583,23 @@ function layout(blocks, canvas) {
   const L = lefts[(lefts.length * .01) | 0], R = rights[Math.min(rights.length - 1, (rights.length * .99) | 0)];
 
   // specks, binding holes, page edges: short scraps outside the text column, or too tiny to be type
-  lines = lines.map(ws => ws.filter((w, i) => {
-    const out = w.x0 > R + H * .4 || w.x1 < L - H * 4;
-    if (out && solid(w.t) < 3) return false;
-    if (i && !solid(w.t) && w.c < 60 && w.x0 - ws[i - 1].x1 > H * 1.5) return false;
-    return true;
-  })).filter(ws => ws.length && (
-    ws.some(w => w.c >= 60 && solid(w.t) >= 3) ||                        // at least one believable word
+  const stray = (w, i, ws) => {
+    const n = solid(w.t), tall = w.y1 - w.y0;
+    const before = i ? w.x0 - ws[i - 1].x1 : Infinity, after = i < ws.length - 1 ? ws[i + 1].x0 - w.x1 : Infinity;
+    if ((w.x0 > R + H * .4 || w.x1 < L - H * 4) && n < 3) return true;      // outside the text column
+    if (!i && ws.length > 1 && GLYPH.test(w.t) && after < H * 4) return false; // may be a bullet: decided below
+    if (/^[.,:;'"`´’‘·_~^\\|]+$/.test(w.t) && !(w.t === '|' && w.c >= 80)) return true; // punctuation never stands alone
+    if (!n && w.c < 70) return true;                                        // a symbol it isn't sure about
+    if (n < 3 && (tall > H * 2.2 || tall < H * .3)) return true;            // not the size of type
+    if (n < 3 && w.c < 75 && Math.min(before, after) > H * 1.5) return true; // a scrap floating on its own
+    return n < 3 && w.c < 30 && Math.min(before, after) > H * .8;       // words sitting in the text are kept, sure or not
+  };
+  lines = lines.map(ws => {
+    ws = [...ws]; // one at a time: removing a scrap changes who the neighbours are
+    for (let i; (i = ws.findIndex(stray)) >= 0;) ws.splice(i, 1);
+    return ws;
+  }).filter(ws => ws.length && (
+    ws.some(w => solid(w.t) >= 3 && w.c >= (solid(w.t) > 5 ? 35 : 60)) ||                        // at least one believable word
     (ws.every(w => w.c >= 70) && ws.some(w => /\d/.test(w.t))) ||       // or a clean number
     (ws.length === 1 && GLYPH.test(ws[0].t) && ws[0].x1 < R - H * 4)));  // or a lone bullet, joined below
 
@@ -618,6 +628,7 @@ function layout(blocks, canvas) {
     }
     r.markX = a.x0;
     const body = r.mark ? r.ws.slice(1) : r.ws;
+    while (r.mark && body.length > 1 && GLYPH.test(body[0].t) && body[1].x0 - body[0].x1 > H * .5) body.shift(); // bullet read twice
     r.x0 = body[0].x0; r.x1 = body[body.length - 1].x1;
     r.text = body.map(w => w.t).join(' ');
     r.h = mid(body.filter(w => solid(w.t) >= 3).map(w => w.y1 - w.y0)) || H;
@@ -631,16 +642,16 @@ function paragraphs(lay) {
   for (let i = 1; i < rows.length; i++) { const d = rows[i].y1 - rows[i - 1].y1; if (d > H * .6 && d < H * 5) steps.push(d); }
   steps.sort((a, b) => a - b);
   const pitch = Math.min(steps[(steps.length * .2) | 0] || H * 1.5, H * 2.4); // normal line spacing
-  const heading = r => !r.mark && r.text.length < 90 && !/[.,;]$/.test(r.text) && solid(r.text) > 2 &&
-    (r.h > H * 1.55 || (r.stroke > lay.stroke * 1.22 && !/:$/.test(r.text) && r.x1 < R - (R - L) * .15));
+  const big = r => !r.mark && r.h > H * 1.55 && r.stroke > lay.stroke * 1.2 && r.text.length < 90 && solid(r.text) > 2;
+  const title = r => big(r) || (!r.mark && r.stroke > lay.stroke * 1.22 && !/[.,;:]$/.test(r.text) && r.x1 < R - (R - L) * .15);
   const out = [];
   rows.forEach((r, i) => {
     const prev = rows[i - 1], cur = out[out.length - 1];
     const d = prev ? r.y1 - prev.y1 : 0, open = !prev || d > pitch * 1.4 || d < 0;
-    const head = heading(r) && (open || r.h > H * 1.55);
+    const head = title(r) && (open || big(r));
     const ended = prev && prev.x1 < R - (R - L) * .15 && /[.:!?…]$/.test(prev.text) && /^[\p{Lu}\d¿¡«"]/u.test(r.text);
     const fresh = open || r.mark || head !== cur.head || ended;
-    if (fresh) out.push({ mark: r.mark, x: r.markX, head, h: r.h, lines: [r.text], y: r.y0 });
+    if (fresh) out.push({ mark: r.mark, x: r.markX, head, big: big(r), h: r.h, lines: [r.text], y: r.y0 });
     else cur.lines.push(r.text);
   });
   return out;
@@ -660,11 +671,14 @@ function toMarkdown(lay, height) {
     }
     stack = []; was = false;
     const level = p.h > lay.H * 1.8 ? '# ' : '## ';
-    out += (out ? '\n\n' : '') + (p.head ? level + text.replace(/[:.]$/, '') : text);
+    out += (out ? '\n\n' : '') + (p.big ? level + text.replace(/[:.]$/, '') : text);
   }
   return out ? out + '\n' : '';
 }
-function toText(lay) { return (lay.rows || []).map(r => (r.mark ? (r.mark === '-' ? '•' : r.mark) + ' ' : '') + r.text).join('\n') + '\n'; }
+function toText(lay) { // same paragraphs, no markup: a blank line between them, bullets on their own lines
+  return paragraphs(lay).map((p, i, all) => (!i ? '' : p.mark && all[i - 1].mark ? '\n' : '\n\n') +
+    (p.mark ? (p.mark === '-' ? '•' : p.mark) + ' ' : '') + joinLines(p.lines)).join('') + '\n';
+}
 
 function boxesCanvas() {
   const c = document.createElement('canvas');
