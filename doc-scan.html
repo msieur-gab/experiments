@@ -556,7 +556,7 @@ function joinLines(lines) {
 }
 // Layout is rebuilt from where the words sit on the page. Tesseract's own paragraphs are ignored:
 // they swallow bullets, merge blocks, and pick up binding holes and page edges as letters.
-const GLYPH = /^[•·▪◦●○■□➢►*\-–—«»¢©®°+eoOaDnmu0cs.,:=]$/;   // what a bullet gets read as
+const GLYPH = /^[•·▪◦●○■□➢►*\-–—«»¢©®°+eoOaDnmu0cs.,:=]$|^[^\p{L}\p{N}\s]{2}$/u;   // what a bullet gets read as
 const NUMBERED = /^(\d{1,3}|[a-zA-Z])[.)]$/;
 const mid = a => a.length ? [...a].sort((x, y) => x - y)[a.length >> 1] : 0;
 const solid = t => (t.match(/[\p{L}\p{N}]/gu) || []).length;
@@ -632,12 +632,12 @@ function paragraphs(lay) {
   steps.sort((a, b) => a - b);
   const pitch = Math.min(steps[(steps.length * .2) | 0] || H * 1.5, H * 2.4); // normal line spacing
   const heading = r => !r.mark && r.text.length < 90 && !/[.,;]$/.test(r.text) && solid(r.text) > 2 &&
-    (r.h > H * 1.3 || (r.stroke > lay.stroke * 1.22 && !/:$/.test(r.text) && r.x1 < R - (R - L) * .15));
+    (r.h > H * 1.55 || (r.stroke > lay.stroke * 1.22 && !/:$/.test(r.text) && r.x1 < R - (R - L) * .15));
   const out = [];
   rows.forEach((r, i) => {
     const prev = rows[i - 1], cur = out[out.length - 1];
     const d = prev ? r.y1 - prev.y1 : 0, open = !prev || d > pitch * 1.4 || d < 0;
-    const head = heading(r) && (open || r.h > H * 1.3);
+    const head = heading(r) && (open || r.h > H * 1.55);
     const ended = prev && prev.x1 < R - (R - L) * .15 && /[.:!?…]$/.test(prev.text) && /^[\p{Lu}\d¿¡«"]/u.test(r.text);
     const fresh = open || r.mark || head !== cur.head || ended;
     if (fresh) out.push({ mark: r.mark, x: r.markX, head, h: r.h, lines: [r.text], y: r.y0 });
