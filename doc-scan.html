@@ -523,7 +523,7 @@ function getWorker(lang) {
     } else {
       await ocrWorker.reinitialize(lang, 1);
     }
-    await ocrWorker.setParameters({ user_defined_dpi: '300', preserve_interword_spaces: '1' });
+    await ocrWorker.setParameters({ user_defined_dpi: '300', tessedit_pageseg_mode: '3' });
     return ocrWorker;
   })();
   ocrReady.catch(() => { ocrReady = null; });
@@ -543,10 +543,6 @@ function forOcr(src) {
   return c;
 }
 
-function lineH(l) {
-  const r = l.rowAttributes?.rowHeight;
-  return r > 0 ? r : l.bbox.y1 - l.bbox.y0;
-}
 function joinLines(lines) {
   let out = '';
   for (const raw of lines) {
@@ -558,43 +554,117 @@ function joinLines(lines) {
   }
   return out;
 }
-const BULLET = /^([•·▪◦●○■□➢►\-–—*]|\d{1,3}[.)]|[a-z][.)])\s+/;
-function toMarkdown(blocks) {
-  const all = [];
-  blocks.forEach(b => b.paragraphs.forEach(p => p.lines.forEach(l => { if (l.text.trim()) all.push(lineH(l)); })));
-  if (!all.length) return '';
-  all.sort((a, b) => a - b);
-  const median = all[Math.floor(all.length / 2)];
-  const parts = [];
-  for (const b of blocks) for (const p of b.paragraphs) {
-    const lines = p.lines.filter(l => l.text.trim());
-    if (!lines.length) continue;
-    const texts = lines.map(l => l.text.trim());
-    const avg = lines.reduce((s, l) => s + lineH(l), 0) / lines.length;
-    const ratio = avg / median;
-    const joined = joinLines(texts);
+// Layout is rebuilt from where the words sit on the page. Tesseract's own paragraphs are ignored:
+// they swallow bullets, merge blocks, and pick up binding holes and page edges as letters.
+const GLYPH = /^[•·▪◦●○■□➢►*\-–—«»¢©®°+eoOaDnmu0cs.,:=]$/;   // what a bullet gets read as
+const NUMBERED = /^(\d{1,3}|[a-zA-Z])[.)]$/;
+const mid = a => a.length ? [...a].sort((x, y) => x - y)[a.length >> 1] : 0;
+const solid = t => (t.match(/[\p{L}\p{N}]/gu) || []).length;
 
-    if (lines.length <= 2 && ratio >= 1.3 && joined.length < 120) {
-      const level = ratio >= 1.9 ? 1 : ratio >= 1.55 ? 2 : 3;
-      parts.push('#'.repeat(level) + ' ' + joined.replace(/[:.]$/, ''));
-      continue;
-    }
-    if (texts.some(t => BULLET.test(t))) {
-      const items = [];
-      for (const t of texts) {
-        const m = t.match(BULLET);
-        if (m) items.push({ num: /\d/.test(m[1]) ? m[1] : null, lines: [t.slice(m[0].length)] });
-        else if (items.length) items[items.length - 1].lines.push(t);
-        else items.push({ num: null, plain: true, lines: [t] });
-      }
-      parts.push(items.map(it => it.plain ? joinLines(it.lines)
-        : (it.num ? it.num.replace(')', '.') + ' ' : '- ') + joinLines(it.lines)).join('\n'));
-      continue;
-    }
-    parts.push(joined);
+function strokeWidth(px, W, b) { // average run of ink: bold type has wider strokes
+  let ink = 0, runs = 0;
+  for (let y = b.y0; y < b.y1; y++) for (let x = b.x0, on = false; x < b.x1; x++) {
+    const d = px[(y * W + x) * 4] < 128;
+    if (d) { ink++; if (!on) runs++; }
+    on = d;
   }
-  return parts.join('\n\n') + '\n';
+  return runs ? ink / runs : 0;
 }
+function layout(blocks, canvas) {
+  let lines = [];
+  for (const b of blocks) for (const p of b.paragraphs) for (const l of p.lines) {
+    const ws = l.words.filter(w => w.text.trim()).map(w => ({ t: w.text.trim(), c: w.confidence, ...w.bbox }));
+    if (ws.length) lines.push(ws);
+  }
+  const real = lines.flat().filter(w => w.c >= 60 && solid(w.t) >= 3);
+  if (!real.length) return { rows: [], H: 0 };
+  const H = mid(real.map(w => w.y1 - w.y0));
+  const lefts = real.map(w => w.x0).sort((a, b) => a - b), rights = real.map(w => w.x1).sort((a, b) => a - b);
+  const L = lefts[(lefts.length * .01) | 0], R = rights[Math.min(rights.length - 1, (rights.length * .99) | 0)];
+
+  // specks, binding holes, page edges: short scraps outside the text column, or too tiny to be type
+  lines = lines.map(ws => ws.filter((w, i) => {
+    const out = w.x0 > R + H * .4 || w.x1 < L - H * 4;
+    if (out && solid(w.t) < 3) return false;
+    if (i && !solid(w.t) && w.c < 60 && w.x0 - ws[i - 1].x1 > H * 1.5) return false;
+    return true;
+  })).filter(ws => ws.length && (
+    ws.some(w => w.c >= 60 && solid(w.t) >= 3) ||                        // at least one believable word
+    (ws.every(w => w.c >= 70) && ws.some(w => /\d/.test(w.t))) ||       // or a clean number
+    (ws.length === 1 && GLYPH.test(ws[0].t) && ws[0].x1 < R - H * 4)));  // or a lone bullet, joined below
+
+  let rows = lines.map(ws => ({ ws, y0: mid(ws.map(w => w.y0)), y1: mid(ws.map(w => w.y1)) }));
+  // a bullet sometimes comes back as its own line: put it back in front of its text
+  for (let i = 0; i < rows.length; i++) {
+    const a = rows[i]; if (a.ws.length > 1 || !GLYPH.test(a.ws[0].t)) continue;
+    const cy = (a.y0 + a.y1) / 2;
+    const to = rows.find(r => r !== a && cy > r.y0 && cy < r.y1 && r.ws[0].x0 > a.ws[0].x0 && r.ws[0].x0 - a.ws[0].x1 < H * 4);
+    if (to) to.ws.unshift(a.ws[0]);
+    rows.splice(i--, 1);
+  }
+  // one column: read top to bottom. several columns: keep the engine's order
+  const beside = rows.filter(a => rows.some(b => b !== a && b.y0 < (a.y0 + a.y1) / 2 && b.y1 > (a.y0 + a.y1) / 2)).length;
+  const single = beside < rows.length * .25;
+  if (single) rows.sort((a, b) => a.y0 - b.y0);
+
+  const px = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+  for (const r of rows) {
+    const [a, b] = r.ws;
+    r.mark = null;
+    if (b) {
+      const gap = b.x0 - a.x1;
+      if (NUMBERED.test(a.t) && (/\d/.test(a.t) || gap > H * .6)) r.mark = a.t.replace(')', '.');
+      else if (GLYPH.test(a.t) && gap > H * .5 && (a.y1 - a.y0 < H * .75 || gap > H)) r.mark = '-';
+    }
+    r.markX = a.x0;
+    const body = r.mark ? r.ws.slice(1) : r.ws;
+    r.x0 = body[0].x0; r.x1 = body[body.length - 1].x1;
+    r.text = body.map(w => w.t).join(' ');
+    r.h = mid(body.filter(w => solid(w.t) >= 3).map(w => w.y1 - w.y0)) || H;
+    r.stroke = mid(body.filter(w => solid(w.t) >= 2).map(w => strokeWidth(px, canvas.width, w)));
+  }
+  return { rows, H, L, R, single, stroke: mid(rows.map(r => r.stroke)) };
+}
+function paragraphs(lay) {
+  const { rows, H, L, R } = lay, steps = [];
+  if (!rows?.length) return [];
+  for (let i = 1; i < rows.length; i++) { const d = rows[i].y1 - rows[i - 1].y1; if (d > H * .6 && d < H * 5) steps.push(d); }
+  steps.sort((a, b) => a - b);
+  const pitch = Math.min(steps[(steps.length * .2) | 0] || H * 1.5, H * 2.4); // normal line spacing
+  const heading = r => !r.mark && r.text.length < 90 && !/[.,;]$/.test(r.text) && solid(r.text) > 2 &&
+    (r.h > H * 1.3 || (r.stroke > lay.stroke * 1.22 && !/:$/.test(r.text) && r.x1 < R - (R - L) * .15));
+  const out = [];
+  rows.forEach((r, i) => {
+    const prev = rows[i - 1], cur = out[out.length - 1];
+    const d = prev ? r.y1 - prev.y1 : 0, open = !prev || d > pitch * 1.4 || d < 0;
+    const head = heading(r) && (open || r.h > H * 1.3);
+    const ended = prev && prev.x1 < R - (R - L) * .15 && /[.:!?…]$/.test(prev.text) && /^[\p{Lu}\d¿¡«"]/u.test(r.text);
+    const fresh = open || r.mark || head !== cur.head || ended;
+    if (fresh) out.push({ mark: r.mark, x: r.markX, head, h: r.h, lines: [r.text], y: r.y0 });
+    else cur.lines.push(r.text);
+  });
+  return out;
+}
+function toMarkdown(lay, height) {
+  let ps = paragraphs(lay);
+  const last = ps[ps.length - 1];
+  if (last && ps.length > 1 && last.y > height * .85 && /^[-–— ]*\d{1,4}[-–— ]*$/.test(last.lines.join(''))) ps = ps.slice(0, -1); // page number
+  let out = '', stack = [], was = false;
+  for (const p of ps) {
+    const text = joinLines(p.lines);
+    if (p.mark) { // nesting comes from how far the bullet is indented
+      while (stack.length && p.x < stack[stack.length - 1] - lay.H) stack.pop();
+      if (!stack.length || p.x > stack[stack.length - 1] + lay.H) stack.push(p.x);
+      out += (was ? '\n' : out ? '\n\n' : '') + '  '.repeat(stack.length - 1) + p.mark + ' ' + text;
+      was = true; continue;
+    }
+    stack = []; was = false;
+    const level = p.h > lay.H * 1.8 ? '# ' : '## ';
+    out += (out ? '\n\n' : '') + (p.head ? level + text.replace(/[:.]$/, '') : text);
+  }
+  return out ? out + '\n' : '';
+}
+function toText(lay) { return (lay.rows || []).map(r => (r.mark ? (r.mark === '-' ? '•' : r.mark) + ' ' : '') + r.text).join('\n') + '\n'; }
 
 function boxesCanvas() {
   const c = document.createElement('canvas');
@@ -654,7 +724,8 @@ async function runOcr() {
     const words = [];
     (data.blocks || []).forEach(b => b.paragraphs.forEach(p => p.lines.forEach(l => l.words.forEach(w => w.text.trim() && words.push(w)))));
     const unsure = words.filter(w => w.confidence < 60).length;
-    ocr = { key, canvas, data, text: data.text.trim() + '\n', md: toMarkdown(data.blocks || []) };
+    const lay = layout(data.blocks || [], canvas);
+    ocr = { key, canvas, data, text: toText(lay), md: toMarkdown(lay, canvas.height) };
     $('textStats').textContent =
       `${lang} · read in ${(t / 1000).toFixed(1)} s` + (tLoad > 300 ? ` (+${(tLoad / 1000).toFixed(1)} s loading)` : '') +
       ` · ${words.length} words · conf ${Math.round(data.confidence)} · ${unsure} unsure · ${canvas.width}×${canvas.height}`;
